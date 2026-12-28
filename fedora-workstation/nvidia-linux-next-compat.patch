@@ -1,0 +1,756 @@
+NVIDIA 620.73.04 linux-next API compatibility
+
+Base: NVIDIA/open-gpu-kernel-modules a4b95f6a2db0bba10ccaccef79190a3c18dcf14a
+Handles buffered procfs ownership, rdmsrq, dma_fence_init flags, and the
+linux-next 20261124 dma_buf_{map,unmap}_sgt rename (locking unchanged).
+Register the buffered-procfs probe for standalone nvidia-modeset builds too.
+Original compile validation: linux-next 3191063649dbf7c0d0b768e1f3655e4c5fc6edb5
+and Fedora 7.3.4-300.fc45.x86_64. Runtime validation remains required.
+
+diff --git a/kernel-open/common/inc/nv-linux.h b/kernel-open/common/inc/nv-linux.h
+--- a/kernel-open/common/inc/nv-linux.h
++++ b/kernel-open/common/inc/nv-linux.h
+@@ -103,6 +103,12 @@
+ 
+ #if defined(NV_LINUX_DMA_BUF_H_PRESENT)
+ #include <linux/dma-buf.h>
++#endif
++
++/* linux-next renamed the sg-table API without changing reservation locking. */
++#if defined(NV_DMA_BUF_MAP_SGT_PRESENT)
++#define dma_buf_map_attachment dma_buf_map_sgt
++#define dma_buf_unmap_attachment dma_buf_unmap_sgt
+ #endif
+ 
+ /* task and signal-related items */
+diff --git a/kernel-open/common/inc/nv-procfs-utils.h b/kernel-open/common/inc/nv-procfs-utils.h
+index 6ae773e8..35e2fc58 100644
+--- a/kernel-open/common/inc/nv-procfs-utils.h
++++ b/kernel-open/common/inc/nv-procfs-utils.h
+@@ -28,6 +28,7 @@
+ #ifdef CONFIG_PROC_FS
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
++#include <linux/uaccess.h>
+ 
+ /*
+  * Allow procfs to create file to exercise error forwarding.
+@@ -48,7 +49,11 @@ typedef struct proc_ops nv_proc_ops_t;
+ 
+ #define NV_PROC_OPS_OPEN    proc_open
+ #define NV_PROC_OPS_READ    proc_read
++#if defined(NV_PROC_OPS_HAS_PROC_WRITE_BUF)
++#define NV_PROC_OPS_WRITE   proc_write_buf
++#else
+ #define NV_PROC_OPS_WRITE   proc_write
++#endif
+ #define NV_PROC_OPS_LSEEK   proc_lseek
+ #define NV_PROC_OPS_RELEASE proc_release
+ #else
+@@ -63,6 +68,52 @@ typedef struct file_operations nv_proc_ops_t;
+ #define NV_PROC_OPS_RELEASE release
+ #endif
+ 
++#if defined(NV_PROC_OPS_HAS_PROC_WRITE_BUF)
++/* Procfs owns the seq_file on kernels with the buffered proc_ops API. */
++#define NV_PROC_SEQ_OPS(show) .proc_show = (show),
++#define NV_PROC_SEQ_SIMPLE_OPEN(name, show)
++#define NV_PROC_SEQ_SIMPLE_OPS(name, show) NV_PROC_SEQ_OPS(show)
++#define NV_PROC_WRITE_BUFFER char *
++#define NV_PROC_WRITE_SIZE(size) .proc_write_size = (size),
++
++static inline int nv_proc_seq_open(struct file *file,
++                                  int (*show)(struct seq_file *, void *),
++                                  void *data)
++{
++    ((struct seq_file *)file->private_data)->private = data;
++    return 0;
++}
++
++static inline void nv_proc_seq_release(struct inode *inode, struct file *file)
++{
++}
++
++static inline unsigned long nv_proc_copy_write_buffer(void *dst, char *src,
++                                                       size_t size)
++{
++    memcpy(dst, src, size);
++    return 0;
++}
++#else
++#define NV_PROC_SEQ_OPS(show)                      \
++    .NV_PROC_OPS_READ  = seq_read,                 \
++    .NV_PROC_OPS_LSEEK = seq_lseek,
++#define NV_PROC_SEQ_SIMPLE_OPEN(name, show)                         \
++    static int name(struct inode *inode, struct file *file)         \
++    {                                                             \
++        return single_open(file, show, NV_PDE_DATA(inode));        \
++    }
++#define NV_PROC_SEQ_SIMPLE_OPS(name, show)                          \
++    NV_PROC_SEQ_OPS(show)                                         \
++    .NV_PROC_OPS_OPEN    = name,                                   \
++    .NV_PROC_OPS_RELEASE = single_release,
++#define NV_PROC_WRITE_BUFFER const char __user *
++#define NV_PROC_WRITE_SIZE(size)
++#define nv_proc_seq_open single_open
++#define nv_proc_seq_release single_release
++#define nv_proc_copy_write_buffer copy_from_user
++#endif
++
+ #define NV_CREATE_PROC_FILE(filename,parent,__name,__data)               \
+    ({                                                                    \
+         struct proc_dir_entry *__entry;                                  \
+@@ -91,6 +142,22 @@ typedef struct file_operations nv_proc_ops_t;
+ #define NV_PDE_DATA(inode) PDE_DATA(inode)
+ #endif
+ 
++#if defined(NV_PROC_OPS_HAS_PROC_WRITE_BUF)
++#define NV_DEFINE_SINGLE_PROCFS_FILE_READ_ONLY(name, lock)           \
++    static int nv_procfs_show_lock_##name(struct seq_file *s, void *v) \
++    {                                                              \
++        int ret = nv_down_read_interruptible(&lock);                \
++        if (ret < 0)                                               \
++            return ret;                                            \
++        ret = nv_procfs_read_##name(s, v);                          \
++        up_read(&lock);                                            \
++        return ret;                                                \
++    }                                                              \
++                                                                   \
++    static const nv_proc_ops_t nv_procfs_##name##_fops = {           \
++        NV_PROC_SEQ_OPS(nv_procfs_show_lock_##name)                 \
++    };
++#else
+ #define NV_DEFINE_SINGLE_PROCFS_FILE_HELPER(name, lock)                     \
+     static ssize_t nv_procfs_read_lock_##name(                              \
+         struct file *file,                                                  \
+@@ -144,34 +211,15 @@ typedef struct file_operations nv_proc_ops_t;
+         .NV_PROC_OPS_RELEASE = nv_procfs_release_##name,                    \
+     };
+ 
+-#define NV_DEFINE_SINGLE_PROCFS_FILE_READ_ONLY_WITHOUT_LOCK(name)           \
+-    static int nv_procfs_open_##name(                                       \
+-        struct inode *inode,                                                \
+-        struct file *filep                                                  \
+-    )                                                                       \
+-    {                                                                       \
+-        int ret;                                                            \
+-        ret = single_open(filep, nv_procfs_read_##name,                     \
+-                          NV_PDE_DATA(inode));                              \
+-        return ret;                                                         \
+-    }                                                                       \
+-                                                                            \
+-    static int nv_procfs_release_##name(                                    \
+-        struct inode *inode,                                                \
+-        struct file *filep                                                  \
+-    )                                                                       \
+-    {                                                                       \
+-        return single_release(inode, filep);                                \
+-    }                                                                       \
+-                                                                            \
+-    static const nv_proc_ops_t nv_procfs_##name##_fops = {                  \
+-        NV_PROC_OPS_SET_OWNER()                                             \
+-        .NV_PROC_OPS_OPEN    = nv_procfs_open_##name,                       \
+-        .NV_PROC_OPS_READ    = seq_read,                                    \
+-        .NV_PROC_OPS_LSEEK   = seq_lseek,                                   \
+-        .NV_PROC_OPS_RELEASE = nv_procfs_release_##name,                    \
++#endif
++
++#define NV_DEFINE_SINGLE_PROCFS_FILE_READ_ONLY_WITHOUT_LOCK(name)    \
++    NV_PROC_SEQ_SIMPLE_OPEN(nv_procfs_open_##name, nv_procfs_read_##name) \
++    static const nv_proc_ops_t nv_procfs_##name##_fops = {           \
++        NV_PROC_OPS_SET_OWNER()                                    \
++        NV_PROC_SEQ_SIMPLE_OPS(nv_procfs_open_##name, nv_procfs_read_##name) \
+     };
+ 
+-#endif  /* CONFIG_PROC_FS */
++#endif /* CONFIG_PROC_FS */
+ 
+ #endif /* _NV_PROCFS_UTILS_H */
+diff --git a/kernel-open/conftest.sh b/kernel-open/conftest.sh
+index 05ebfa67..55fc20d2 100755
+--- a/kernel-open/conftest.sh
++++ b/kernel-open/conftest.sh
+@@ -2949,6 +2949,37 @@ compile_test() {
+             compile_check_conftest "$CODE" "NV_PROC_OPS_PRESENT" "" "types"
+         ;;
+ 
++        dma_buf_map_sgt)
++            # Renamed in linux-next 20261124; reservation locking is unchanged.
++            CODE="$CONFTEST_PREAMBLE
++            #include <linux/dma-buf.h>
++            struct sg_table *conftest_dma_buf_map_sgt(struct dma_buf_attachment *a) {
++                dma_buf_unmap_sgt(a, (struct sg_table *)0, DMA_BIDIRECTIONAL);
++                return dma_buf_map_sgt(a, DMA_BIDIRECTIONAL);
++            }"
++            compile_check_conftest "$CODE" "NV_DMA_BUF_MAP_SGT_PRESENT" "" "types"
++        ;;
++
++
++        proc_ops_has_proc_write_buf)
++            CODE="$CONFTEST_PREAMBLE
++            #include <linux/proc_fs.h>
++
++            int conftest_proc_ops_has_proc_write_buf(void) {
++                return offsetof(struct proc_ops, proc_write_buf);
++            }"
++
++            compile_check_conftest "$CODE" "NV_PROC_OPS_HAS_PROC_WRITE_BUF" "" "types"
++        ;;
++
++        rdmsrq)
++            CODE="$CONFTEST_PREAMBLE
++            #include <asm/msr.h>
++
++            typeof(&rdmsrq) conftest_rdmsrq;"
++            compile_check_conftest "$CODE" "NV_RDMSRQ_PRESENT" "" "types"
++        ;;
++
+         drm_crtc_state_has_async_flip)
+             #
+             # Determine if the 'drm_crtc_state' structure has a 'async_flip'
+@@ -4538,6 +4557,17 @@ compile_test() {
+             compile_check_conftest "$CODE" "NV_DMA_FENCE_CHAIN_ALLOC_PRESENT" "" "functions"
+         ;;
+ 
++        dma_fence_init_has_flags)
++            CODE="$CONFTEST_PREAMBLE
++            #include <linux/dma-fence.h>
++
++            void conftest_dma_fence_init(void) {
++                dma_fence_init(NULL, NULL, NULL, 0, 0, 0);
++            }"
++
++            compile_check_conftest "$CODE" "NV_DMA_FENCE_INIT_HAS_FLAGS" "" "types"
++        ;;
++
+         fence_ops_use_64bit_seqno)
+             #
+             # Determine if dma_fence_ops has the use_64bit_seqno member
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-fence.c b/kernel-open/nvidia-drm/nvidia-drm-fence.c
+index c4fad994..4602b57e 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-fence.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-fence.c
+@@ -345,6 +345,19 @@ failed:
+     return NULL;
+ }
+ 
++static void nv_drm_dma_fence_init(struct dma_fence *fence,
++                                  const struct dma_fence_ops *ops,
++                                  spinlock_t *lock, u64 context, u64 seqno,
++                                  bool use_64bit_seqno)
++{
++#if defined(NV_DMA_FENCE_INIT_HAS_FLAGS)
++    dma_fence_init(fence, ops, lock, context, seqno,
++                   use_64bit_seqno ? BIT(DMA_FENCE_FLAG_SEQNO64_BIT) : 0);
++#else
++    dma_fence_init(fence, ops, lock, context, seqno);
++#endif
++}
++
+ static struct dma_fence *__nv_drm_prime_fence_context_create_fence(
+     struct nv_drm_prime_fence_context *nv_prime_fence_context,
+     unsigned int seqno)
+@@ -371,9 +384,9 @@ static struct dma_fence *__nv_drm_prime_fence_context_create_fence(
+ 
+     spin_lock_init(&nv_fence->lock);
+ 
+-    dma_fence_init(&nv_fence->base, &nv_drm_gem_prime_fence_ops,
+-                   &nv_fence->lock, nv_prime_fence_context->base.context,
+-                   seqno);
++    nv_drm_dma_fence_init(&nv_fence->base, &nv_drm_gem_prime_fence_ops,
++                          &nv_fence->lock, nv_prime_fence_context->base.context,
++                          seqno, false);
+ 
+     /* The context maintains a reference to any pending fences. */
+     dma_fence_get(&nv_fence->base);
+@@ -609,7 +622,8 @@ struct nv_drm_semsurf_fence {
+      */
+     struct list_head pending_node;
+ 
+-#if !defined(NV_DMA_FENCE_OPS_HAS_USE_64BIT_SEQNO)
++#if !defined(NV_DMA_FENCE_OPS_HAS_USE_64BIT_SEQNO) && \
++    !defined(NV_DMA_FENCE_INIT_HAS_FLAGS)
+     /* 64-bit version of base.seqno on kernels with 32-bit fence seqno */
+     NvU64 wait_value;
+ #endif
+@@ -705,7 +719,8 @@ to_semsurf_fence_ctx(
+ static inline NvU64
+ __nv_drm_get_semsurf_fence_seqno(const struct nv_drm_semsurf_fence *nv_fence)
+ {
+-#if defined(NV_DMA_FENCE_OPS_HAS_USE_64BIT_SEQNO)
++#if defined(NV_DMA_FENCE_OPS_HAS_USE_64BIT_SEQNO) || \
++    defined(NV_DMA_FENCE_INIT_HAS_FLAGS)
+     return nv_fence->base.seqno;
+ #else
+     return nv_fence->wait_value;
+@@ -1456,14 +1471,14 @@ static struct dma_fence *__nv_drm_semsurf_fence_ctx_create_fence(
+ 
+     fence = &nv_fence->base;
+     spin_lock_init(&nv_fence->lock);
+-#if !defined(NV_DMA_FENCE_OPS_HAS_USE_64BIT_SEQNO)
++#if !defined(NV_DMA_FENCE_OPS_HAS_USE_64BIT_SEQNO) && \
++    !defined(NV_DMA_FENCE_INIT_HAS_FLAGS)
+     nv_fence->wait_value = wait_value;
+ #endif
+ 
+     /* Initializes the fence with one reference (for the caller) */
+-    dma_fence_init(fence, &nv_drm_semsurf_fence_ops,
+-                   &nv_fence->lock,
+-                   ctx->base.context, wait_value);
++    nv_drm_dma_fence_init(fence, &nv_drm_semsurf_fence_ops,
++                          &nv_fence->lock, ctx->base.context, wait_value, true);
+ 
+     __nv_drm_semsurf_ctx_add_pending(ctx, nv_fence, timeout_value_ms);
+ 
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-sources.mk b/kernel-open/nvidia-drm/nvidia-drm-sources.mk
+index b723aebf..c14da1a2 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-sources.mk
++++ b/kernel-open/nvidia-drm/nvidia-drm-sources.mk
+@@ -101,6 +101,7 @@ NV_CONFTEST_TYPE_COMPILE_TESTS += drm_file_get_master
+ NV_CONFTEST_TYPE_COMPILE_TESTS += drm_modeset_lock_all_end
+ NV_CONFTEST_TYPE_COMPILE_TESTS += drm_driver_has_dumb_destroy
+ NV_CONFTEST_TYPE_COMPILE_TESTS += fence_ops_use_64bit_seqno
++NV_CONFTEST_TYPE_COMPILE_TESTS += dma_fence_init_has_flags
+ NV_CONFTEST_TYPE_COMPILE_TESTS += drm_aperture_remove_conflicting_framebuffers_has_driver_arg
+ NV_CONFTEST_TYPE_COMPILE_TESTS += drm_aperture_remove_conflicting_framebuffers_has_no_primary_arg
+ NV_CONFTEST_TYPE_COMPILE_TESTS += drm_aperture_remove_conflicting_pci_framebuffers_has_driver_arg
+diff --git a/kernel-open/nvidia/nv-caps.c b/kernel-open/nvidia/nv-caps.c
+index 61e3a4cc..e00f052e 100644
+--- a/kernel-open/nvidia/nv-caps.c
++++ b/kernel-open/nvidia/nv-caps.c
+@@ -362,7 +362,7 @@ static void nv_cap_tables_init(void)
+ }
+ 
+ static ssize_t nv_cap_procfs_write(struct file *file,
+-                                    const char __user *buffer,
++                                    NV_PROC_WRITE_BUFFER buffer,
+                                     size_t count, loff_t *pos)
+ {
+     nv_cap_file_private_t *private = NULL;
+@@ -394,7 +394,7 @@ static ssize_t nv_cap_procfs_write(struct file *file,
+ 
+     proc_buffer = &private->buffer[private->offset];
+ 
+-    if (copy_from_user(proc_buffer, buffer, count))
++    if (nv_proc_copy_write_buffer(proc_buffer, buffer, count))
+     {
+         nv_printf(NV_DBG_ERRORS, "nv-caps: failed to copy in proc data!\n");
+         count = -EFAULT;
+@@ -404,7 +404,8 @@ static ssize_t nv_cap_procfs_write(struct file *file,
+     private->offset += count;
+     proc_buffer[count] = '\0';
+ 
+-    *pos = private->offset;
++    if (pos != NULL)
++        *pos = private->offset;
+ 
+ done:
+     up_read(&nv_system_pm_lock);
+@@ -448,7 +449,7 @@ static int nv_cap_procfs_open(struct inode *inode, struct file *file)
+     private->offset = 0;
+     private->modify = cap->modify;
+ 
+-    rc = single_open(file, nv_cap_procfs_read, private);
++    rc = nv_proc_seq_open(file, nv_cap_procfs_read, private);
+     if (rc < 0)
+     {
+         NV_KFREE(private, sizeof(nv_cap_file_private_t));
+@@ -470,7 +471,7 @@ static int nv_cap_procfs_release(struct inode *inode, struct file *file)
+         private = s->private;
+     }
+ 
+-    single_release(inode, file);
++    nv_proc_seq_release(inode, file);
+ 
+     if (private != NULL)
+     {
+@@ -491,7 +492,9 @@ static int nv_cap_procfs_release(struct inode *inode, struct file *file)
+      * All open files using the proc entry will be invalidated
+      * if the entry is removed.
+      */
++#if !defined(NV_PROC_OPS_HAS_PROC_WRITE_BUF)
+     file->private_data = NULL;
++#endif
+ 
+     return 0;
+ }
+@@ -501,8 +504,8 @@ static nv_proc_ops_t g_nv_cap_procfs_fops = {
+     .NV_PROC_OPS_OPEN    = nv_cap_procfs_open,
+     .NV_PROC_OPS_RELEASE = nv_cap_procfs_release,
+     .NV_PROC_OPS_WRITE   = nv_cap_procfs_write,
+-    .NV_PROC_OPS_READ    = seq_read,
+-    .NV_PROC_OPS_LSEEK   = seq_lseek,
++    NV_PROC_WRITE_SIZE(NV_CAP_PROCFS_WRITE_BUF_SIZE - 1)
++    NV_PROC_SEQ_OPS(nv_cap_procfs_read)
+ };
+ 
+ /* forward declaration of g_nv_cap_drv_fops */
+diff --git a/kernel-open/nvidia/nv-procfs.c b/kernel-open/nvidia/nv-procfs.c
+index c73180bd..68ce1e1f 100644
+--- a/kernel-open/nvidia/nv-procfs.c
++++ b/kernel-open/nvidia/nv-procfs.c
+@@ -333,7 +333,7 @@ nv_procfs_open_registry(
+         return retval;
+     }
+ 
+-    retval = single_open(file, nv_procfs_read_registry, nvpp);
++    retval = nv_proc_seq_open(file, nv_procfs_read_registry, nvpp);
+     if (retval < 0)
+     {
+         nv_procfs_close_file(nvpp);
+@@ -343,7 +343,7 @@ nv_procfs_open_registry(
+     retval = nv_down_read_interruptible(&nv_system_pm_lock);
+     if (retval < 0)
+     {
+-        single_release(inode, file);
++        nv_proc_seq_release(inode, file);
+         nv_procfs_close_file(nvpp);
+     }
+ 
+@@ -434,7 +434,7 @@ nv_procfs_close_registry(
+ done:
+     up_read(&nv_system_pm_lock);
+ 
+-    single_release(inode, file);
++    nv_proc_seq_release(inode, file);
+ 
+     nv_procfs_close_file(nvpp);
+ 
+@@ -509,7 +509,7 @@ nv_procfs_read_registry(
+ static ssize_t
+ nv_procfs_write_file(
+     struct file   *file,
+-    const char __user *buffer,
++    NV_PROC_WRITE_BUFFER buffer,
+     size_t count,
+     loff_t *pos
+ )
+@@ -542,7 +542,7 @@ nv_procfs_write_file(
+ 
+     proc_buffer = &((char *)nvpp->data)[nvpp->off];
+ 
+-    if (copy_from_user(proc_buffer, buffer, count))
++    if (nv_proc_copy_write_buffer(proc_buffer, buffer, count))
+     {
+         nv_printf(NV_DBG_ERRORS, "NVRM: failed to copy in proc data!\n");
+         status = -EFAULT;
+@@ -552,7 +552,8 @@ nv_procfs_write_file(
+         nvpp->off += count;
+     }
+ 
+-    *pos = nvpp->off;
++    if (pos != NULL)
++        *pos = nvpp->off;
+ 
+ done:
+     up(&nvpp->sp_lock);
+@@ -563,9 +564,9 @@ done:
+ static nv_proc_ops_t nv_procfs_registry_fops = {
+      NV_PROC_OPS_SET_OWNER()
+     .NV_PROC_OPS_OPEN    = nv_procfs_open_registry,
+-    .NV_PROC_OPS_READ    = seq_read,
++    NV_PROC_SEQ_OPS(nv_procfs_read_registry)
+     .NV_PROC_OPS_WRITE   = nv_procfs_write_file,
+-    .NV_PROC_OPS_LSEEK   = seq_lseek,
++    NV_PROC_WRITE_SIZE(NV_PROC_WRITE_BUFFER_SIZE - 1)
+     .NV_PROC_OPS_RELEASE = nv_procfs_close_registry,
+ };
+ 
+@@ -583,7 +584,7 @@ nv_procfs_show_suspend_depth(
+ static ssize_t
+ nv_procfs_write_suspend_depth(
+     struct file *file,
+-    const char __user *buf,
++    NV_PROC_WRITE_BUFFER buf,
+     size_t count,
+     loff_t *pos
+ )
+@@ -601,7 +602,7 @@ nv_procfs_write_suspend_depth(
+         return -EINVAL;
+     }
+ 
+-    if (copy_from_user(kbuf, buf, count))
++    if (nv_proc_copy_write_buffer(kbuf, buf, count))
+     {
+         return -EFAULT;
+     }
+@@ -630,22 +631,13 @@ nv_procfs_write_suspend_depth(
+     return count;
+ }
+ 
+-static int
+-nv_procfs_open_suspend_depth(
+-    struct inode *inode,
+-    struct file *file
+-)
+-{
+-    return single_open(file, nv_procfs_show_suspend_depth, NULL);
+-}
++NV_PROC_SEQ_SIMPLE_OPEN(nv_procfs_open_suspend_depth, nv_procfs_show_suspend_depth)
+ 
+ static nv_proc_ops_t nv_procfs_suspend_depth_fops = {
+-     NV_PROC_OPS_SET_OWNER()
+-    .NV_PROC_OPS_OPEN    = nv_procfs_open_suspend_depth,
+-    .NV_PROC_OPS_READ    = seq_read,
+-    .NV_PROC_OPS_WRITE   = nv_procfs_write_suspend_depth,
+-    .NV_PROC_OPS_LSEEK   = seq_lseek,
+-    .NV_PROC_OPS_RELEASE = single_release
++    NV_PROC_OPS_SET_OWNER()
++    NV_PROC_SEQ_SIMPLE_OPS(nv_procfs_open_suspend_depth, nv_procfs_show_suspend_depth)
++    .NV_PROC_OPS_WRITE = nv_procfs_write_suspend_depth,
++    NV_PROC_WRITE_SIZE(sizeof("modeset\n"))
+ };
+ 
+ static int
+@@ -661,7 +653,7 @@ nv_procfs_show_suspend(
+ static ssize_t
+ nv_procfs_write_suspend(
+     struct file *file,
+-    const char __user *buf,
++    NV_PROC_WRITE_BUFFER buf,
+     size_t count,
+     loff_t *pos
+ )
+@@ -681,7 +673,7 @@ nv_procfs_write_suspend(
+         return -EINVAL;
+     }
+ 
+-    if (copy_from_user(kbuf, buf, count))
++    if (nv_proc_copy_write_buffer(kbuf, buf, count))
+     {
+         return -EFAULT;
+     }
+@@ -718,22 +710,13 @@ nv_procfs_write_suspend(
+     return count;
+ }
+ 
+-static int
+-nv_procfs_open_suspend(
+-    struct inode *inode,
+-    struct file *file
+-)
+-{
+-    return single_open(file, nv_procfs_show_suspend, NULL);
+-}
++NV_PROC_SEQ_SIMPLE_OPEN(nv_procfs_open_suspend, nv_procfs_show_suspend)
+ 
+ static nv_proc_ops_t nv_procfs_suspend_fops = {
+-     NV_PROC_OPS_SET_OWNER()
+-    .NV_PROC_OPS_OPEN    = nv_procfs_open_suspend,
+-    .NV_PROC_OPS_READ    = seq_read,
+-    .NV_PROC_OPS_WRITE   = nv_procfs_write_suspend,
+-    .NV_PROC_OPS_LSEEK   = seq_lseek,
+-    .NV_PROC_OPS_RELEASE = single_release
++    NV_PROC_OPS_SET_OWNER()
++    NV_PROC_SEQ_SIMPLE_OPS(nv_procfs_open_suspend, nv_procfs_show_suspend)
++    .NV_PROC_OPS_WRITE = nv_procfs_write_suspend,
++    NV_PROC_WRITE_SIZE(sizeof("hibernate\n"))
+ };
+ 
+ #endif
+@@ -843,6 +826,7 @@ static nv_proc_ops_t nv_procfs_exercise_error_forwarding_fops = {
+      NV_PROC_OPS_SET_OWNER()
+     .NV_PROC_OPS_OPEN    = nv_procfs_open_exercise_error_forwarding,
+     .NV_PROC_OPS_WRITE   = nv_procfs_write_file,
++    NV_PROC_WRITE_SIZE(NV_PROC_WRITE_BUFFER_SIZE - 1)
+     .NV_PROC_OPS_RELEASE = nv_procfs_close_exercise_error_forwarding,
+ };
+ 
+@@ -885,7 +869,7 @@ nv_procfs_open_unbind_lock(
+         return retval;
+     }
+ 
+-    retval = single_open(file, nv_procfs_read_unbind_lock, nvpp);
++    retval = nv_proc_seq_open(file, nv_procfs_read_unbind_lock, nvpp);
+     if (retval < 0)
+     {
+         nv_procfs_close_file(nvpp);
+@@ -895,7 +879,7 @@ nv_procfs_open_unbind_lock(
+     retval = nv_down_read_interruptible(&nv_system_pm_lock);
+     if (retval < 0)
+     {
+-        single_release(inode, file);
++        nv_proc_seq_release(inode, file);
+         nv_procfs_close_file(nvpp);
+     }
+ 
+@@ -959,7 +943,7 @@ nv_procfs_close_unbind_lock(
+ done:
+     up_read(&nv_system_pm_lock);
+ 
+-    single_release(inode, file);
++    nv_proc_seq_release(inode, file);
+ 
+     nv_procfs_close_file(nvpp);
+ 
+@@ -969,9 +953,9 @@ done:
+ static nv_proc_ops_t nv_procfs_unbind_lock_fops = {
+     NV_PROC_OPS_SET_OWNER()
+     .NV_PROC_OPS_OPEN    = nv_procfs_open_unbind_lock,
+-    .NV_PROC_OPS_READ    = seq_read,
++    NV_PROC_SEQ_OPS(nv_procfs_read_unbind_lock)
+     .NV_PROC_OPS_WRITE   = nv_procfs_write_file,
+-    .NV_PROC_OPS_LSEEK   = seq_lseek,
++    NV_PROC_WRITE_SIZE(NV_PROC_WRITE_BUFFER_SIZE - 1)
+     .NV_PROC_OPS_RELEASE = nv_procfs_close_unbind_lock,
+ };
+ 
+@@ -1121,7 +1105,7 @@ nv_procfs_open_offline_pages(
+         return retval;
+     }
+ 
+-    retval = single_open(file, nv_procfs_read_offline_pages, nvpp);
++    retval = nv_proc_seq_open(file, nv_procfs_read_offline_pages, nvpp);
+     if (retval < 0)
+     {
+         nv_procfs_close_file(nvpp);
+@@ -1131,7 +1115,7 @@ nv_procfs_open_offline_pages(
+     retval = nv_down_read_interruptible(&nv_system_pm_lock);
+     if (retval < 0)
+     {
+-        single_release(inode, file);
++        nv_proc_seq_release(inode, file);
+         nv_procfs_close_file(nvpp);
+     }
+ 
+@@ -1149,7 +1133,7 @@ nv_procfs_close_offline_pages(
+ 
+     up_read(&nv_system_pm_lock);
+ 
+-    single_release(inode, file);
++    nv_proc_seq_release(inode, file);
+ 
+     nv_procfs_close_file(nvpp);
+ 
+@@ -1206,7 +1190,7 @@ nv_procfs_open_numa_status(
+         return retval;
+     }
+ 
+-    retval = single_open(file, nv_procfs_read_numa_status, nvpp);
++    retval = nv_proc_seq_open(file, nv_procfs_read_numa_status, nvpp);
+     if (retval < 0)
+     {
+         nv_procfs_close_file(nvpp);
+@@ -1216,7 +1200,7 @@ nv_procfs_open_numa_status(
+     retval = nv_down_read_interruptible(&nv_system_pm_lock);
+     if (retval < 0)
+     {
+-        single_release(inode, file);
++        nv_proc_seq_release(inode, file);
+         nv_procfs_close_file(nvpp);
+     }
+ 
+@@ -1298,7 +1282,7 @@ done:
+ 
+     up_read(&nv_system_pm_lock);
+ 
+-    single_release(inode, file);
++    nv_proc_seq_release(inode, file);
+ 
+     nv_procfs_close_file(nvpp);
+ 
+@@ -1308,17 +1292,16 @@ done:
+ static const nv_proc_ops_t nv_procfs_numa_status_fops = {
+     NV_PROC_OPS_SET_OWNER()
+     .NV_PROC_OPS_OPEN    = nv_procfs_open_numa_status,
+-    .NV_PROC_OPS_READ    = seq_read,
++    NV_PROC_SEQ_OPS(nv_procfs_read_numa_status)
+     .NV_PROC_OPS_WRITE   = nv_procfs_write_file,
+-    .NV_PROC_OPS_LSEEK   = seq_lseek,
++    NV_PROC_WRITE_SIZE(NV_PROC_WRITE_BUFFER_SIZE - 1)
+     .NV_PROC_OPS_RELEASE = nv_procfs_close_numa_status,
+ };
+ 
+ static const nv_proc_ops_t nv_procfs_offline_pages_fops = {
+     NV_PROC_OPS_SET_OWNER()
+     .NV_PROC_OPS_OPEN    = nv_procfs_open_offline_pages,
+-    .NV_PROC_OPS_READ    = seq_read,
+-    .NV_PROC_OPS_LSEEK   = seq_lseek,
++    NV_PROC_SEQ_OPS(nv_procfs_read_offline_pages)
+     .NV_PROC_OPS_RELEASE = nv_procfs_close_offline_pages,
+ };
+ 
+diff --git a/kernel-open/nvidia/nv.c b/kernel-open/nvidia/nv.c
+index 03bc901c..c3769b59 100644
+--- a/kernel-open/nvidia/nv.c
++++ b/kernel-open/nvidia/nv.c
+@@ -334,13 +334,27 @@ NvBool nv_is_sme_supported(
+ }
+ #endif
+ 
++#if (defined(MSR_K8_SYSCFG) || defined(MSR_AMD64_SYSCFG)) && defined(NVCPU_X86_64)
++static NvU32 nv_read_msr_low(NvU32 msr)
++{
++#if defined(NV_RDMSRQ_PRESENT)
++    return (NvU32)rdmsrq(msr);
++#else
++    NvU32 low, high;
++
++    rdmsr(msr, low, high);
++    return low;
++#endif
++}
++#endif
++
+ static
+ NvBool nv_detect_sme_enabled(
+     void
+ )
+ {
+ #if (defined(MSR_K8_SYSCFG) || defined(MSR_AMD64_SYSCFG)) && defined(NVCPU_X86_64)
+-    NvU32 lo_val, hi_val;
++    NvU32 lo_val;
+ 
+     if (!nv_is_sme_supported())
+     {
+@@ -348,12 +362,12 @@ NvBool nv_detect_sme_enabled(
+     }
+ 
+ #if defined(MSR_AMD64_SYSCFG)
+-    rdmsr(MSR_AMD64_SYSCFG, lo_val, hi_val);
++    lo_val = nv_read_msr_low(MSR_AMD64_SYSCFG);
+ #if defined(MSR_AMD64_SYSCFG_MEM_ENCRYPT)
+     return (lo_val & MSR_AMD64_SYSCFG_MEM_ENCRYPT) ? NV_TRUE : NV_FALSE;
+ #endif //defined(MSR_AMD64_SYSCFG_MEM_ENCRYPT)
+ #elif defined(MSR_K8_SYSCFG)
+-    rdmsr(MSR_K8_SYSCFG, lo_val, hi_val);
++    lo_val = nv_read_msr_low(MSR_K8_SYSCFG);
+ #if defined(MSR_K8_SYSCFG_MEM_ENCRYPT)
+     return (lo_val & MSR_K8_SYSCFG_MEM_ENCRYPT) ? NV_TRUE : NV_FALSE;
+ #endif //defined(MSR_K8_SYSCFG_MEM_ENCRYPT)
+diff --git a/kernel-open/nvidia-uvm/nvidia-uvm.Kbuild b/kernel-open/nvidia-uvm/nvidia-uvm.Kbuild
+--- a/kernel-open/nvidia-uvm/nvidia-uvm.Kbuild
++++ b/kernel-open/nvidia-uvm/nvidia-uvm.Kbuild
+@@ -72,6 +72,7 @@
+ NV_CONFTEST_TYPE_COMPILE_TESTS += struct_page_has_zone_device_data
+ NV_CONFTEST_TYPE_COMPILE_TESTS += memory_device_coherent_present
+ NV_CONFTEST_TYPE_COMPILE_TESTS += dma_buf_supports_dynamic_importer
++NV_CONFTEST_TYPE_COMPILE_TESTS += dma_buf_map_sgt
+ 
+ NV_CONFTEST_SYMBOL_COMPILE_TESTS += is_export_symbol_present_int_active_memcg
+ NV_CONFTEST_SYMBOL_COMPILE_TESTS += is_export_symbol_present_migrate_vma_setup
+diff --git a/kernel-open/nvidia-modeset/nvidia-modeset.Kbuild b/kernel-open/nvidia-modeset/nvidia-modeset.Kbuild
+--- a/kernel-open/nvidia-modeset/nvidia-modeset.Kbuild
++++ b/kernel-open/nvidia-modeset/nvidia-modeset.Kbuild
+@@ -96,6 +96,7 @@
+ NV_OBJECTS_DEPEND_ON_CONFTEST += $(NVIDIA_MODESET_OBJECTS)
+ 
+ NV_CONFTEST_TYPE_COMPILE_TESTS += proc_ops
++NV_CONFTEST_TYPE_COMPILE_TESTS += proc_ops_has_proc_write_buf
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += pde_data
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += list_is_first
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += ktime_get_raw_ts64
+diff --git a/kernel-open/nvidia/nvidia.Kbuild b/kernel-open/nvidia/nvidia.Kbuild
+index e1e33a55..9da9cc54 100644
+--- a/kernel-open/nvidia/nvidia.Kbuild
++++ b/kernel-open/nvidia/nvidia.Kbuild
+@@ -244,6 +244,9 @@ NV_CONFTEST_SYMBOL_COMPILE_TESTS += is_export_symbol_present_shmem_kernel_file_s
+ NV_CONFTEST_TYPE_COMPILE_TESTS += vmf_insert_pfn_prot
+ NV_CONFTEST_TYPE_COMPILE_TESTS += sysfs_slab_unlink
+ NV_CONFTEST_TYPE_COMPILE_TESTS += proc_ops
++NV_CONFTEST_TYPE_COMPILE_TESTS += proc_ops_has_proc_write_buf
++NV_CONFTEST_TYPE_COMPILE_TESTS += rdmsrq
++NV_CONFTEST_TYPE_COMPILE_TESTS += dma_buf_map_sgt
+ NV_CONFTEST_TYPE_COMPILE_TESTS += vmalloc_has_pgprot_t_arg
+ NV_CONFTEST_TYPE_COMPILE_TESTS += pgprot_encrypted
+ NV_CONFTEST_TYPE_COMPILE_TESTS += mm_has_mmap_lock

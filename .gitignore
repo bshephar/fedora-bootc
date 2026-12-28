@@ -15,3 +15,6 @@
 *.auth
 *.esl
 secrets/
+
+__pycache__/
+*.pyc

@@ -1,0 +1,21 @@
+{
+  "source_commit": "61dcc93722ecb418bb5f2e00923f05b4b8051dd1",
+  "driver_version": "615.71.09",
+  "kernel": "7.2.11-300.fc45.x86_64",
+  "patch_sha256": "29199699eb26a099e56f3b553ae36783fb1b27843414c099ca96a2b8dae6cc54",
+  "checks": [
+    "full five-module build",
+    "repeat build through build.sh",
+    "module version and vermagic",
+    "sem_diag parameter",
+    "private KAPI suffix in DRM and modeset binaries",
+    "matching KAPI headers",
+    "clean-base patch application check",
+    "reverse patch application check",
+    "snapshot C harness: mixed states, unexpected payload, zero count, samples, no writes",
+    "shell syntax and git diff --check"
+  ],
+  "installed": false,
+  "live_tested": false,
+  "runtime_status": "Reduced logging revision builds, but is not deployed or runtime validated"
+}

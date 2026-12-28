@@ -1,0 +1,3 @@
+work/
+.git/
+**/__pycache__/

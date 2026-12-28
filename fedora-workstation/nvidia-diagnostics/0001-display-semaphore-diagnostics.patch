@@ -1,0 +1,338 @@
+diff --git a/kernel-open/common/inc/nvkms-kapi.h b/kernel-open/common/inc/nvkms-kapi.h
+index f958cf8..4753c50 100644
+--- a/kernel-open/common/inc/nvkms-kapi.h
++++ b/kernel-open/common/inc/nvkms-kapi.h
+@@ -1598,6 +1598,12 @@ struct NvKmsKapiFunctionsTable {
+         NvU32 semaphoreIndex
+     );
+ 
++    /* Diagnostic snapshot; counts[4] and samples[8] are caller-owned.
++     * Reads race hardware/callback updates and do not form an atomic snapshot.
++     */
++    void (*snapshotDisplaySemaphores)(struct NvKmsKapiDevice *device,
++                                      NvU32 counts[4], NvU32 samples[8]);
++
+     /*!
+      * Immediately cancel use of a display semaphore by resetting its value to
+      * its initial state.
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-drv.c b/kernel-open/nvidia-drm/nvidia-drm-drv.c
+index 64df8c0..1d892a8 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-drv.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-drv.c
+@@ -831,6 +831,10 @@ static int nv_drm_dev_load(struct drm_device *dev)
+     nv_dev->display_semaphores.count =
+         resInfo.caps.numDisplaySemaphores;
+     nv_dev->display_semaphores.next_index = 0;
++    atomic_set(&nv_dev->sem_diag_snapshots, 0);
++    atomic_set(&nv_dev->sem_diag_events, 0);
++    atomic_set(&nv_dev->sem_diag_ticket, 0);
++    nv_drm_sem_snapshot(nv_dev, "allocated");
+ 
+     nv_dev->vtFbBaseAddress = resInfo.vtFbBaseAddress;
+     nv_dev->vtFbSize = resInfo.vtFbSize;
+@@ -2379,6 +2383,11 @@ void nv_drm_suspend_resume(NvBool suspend)
+             continue;
+         }
+ 
++        if (nv_drm_sem_diag) {
++            atomic_set(&nv_dev->sem_diag_snapshots, 0);
++            atomic_set(&nv_dev->sem_diag_events, 0);
++            nv_drm_sem_snapshot(nv_dev, suspend ? "suspend-entry" : "resume-entry");
++        }
+         if (suspend) {
+             drm_kms_helper_poll_disable(dev);
+ #if defined(NV_DRM_FBDEV_AVAILABLE)
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-linux.c b/kernel-open/nvidia-drm/nvidia-drm-linux.c
+index aaa2fbd..db6f42d 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-linux.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-linux.c
+@@ -32,6 +32,8 @@
+ MODULE_PARM_DESC(
+     modeset,
+     "Enable atomic kernel modesetting (1 = enable (default), 0 = disable)");
++MODULE_PARM_DESC(sem_diag, "Bounded display semaphore diagnostics (default off)");
++module_param_named(sem_diag, nv_drm_sem_diag, bool, 0444);
+ module_param_named(modeset, nv_drm_modeset_module_param, bool, 0444);
+ 
+ #if defined(NV_DRM_FBDEV_AVAILABLE)
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-modeset.c b/kernel-open/nvidia-drm/nvidia-drm-modeset.c
+index 82325f4..4f969e5 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-modeset.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-modeset.c
+@@ -49,6 +49,31 @@
+ 
+ #include <linux/dma-fence.h>
+ 
++/* At most 512 detailed records per device per PM phase.  Saturation avoids
++ * unbounded logging on a busy desktop; missing records do not imply no event.
++ */
++static bool nv_drm_sem_log(struct nv_drm_device *nv_dev)
++{
++    return nv_drm_sem_diag &&
++        atomic_add_unless(&nv_dev->sem_diag_events, 1, 512);
++}
++
++void nv_drm_sem_snapshot(struct nv_drm_device *nv_dev, const char *phase)
++{
++    NvU32 counts[4], samples[8];
++    if (!nv_drm_sem_diag ||
++        !atomic_add_unless(&nv_dev->sem_diag_snapshots, 1, 8)) return;
++    nvKms->snapshotDisplaySemaphores(nv_dev->pDevice, counts, samples);
++    NV_DRM_DEV_LOG_INFO(nv_dev,
++        "SEM_DIAG %s total=%u done=%u pending=%u ready=%u other=%u "
++        "sample0_7=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x events=%d",
++        phase, nv_dev->display_semaphores.count,
++        counts[0], counts[1], counts[2], counts[3],
++        samples[0], samples[1], samples[2], samples[3],
++        samples[4], samples[5], samples[6], samples[7],
++        atomic_read(&nv_dev->sem_diag_events));
++}
++
+ struct nv_drm_atomic_state {
+     struct NvKmsKapiRequestedModeSetConfig config;
+     nv_drm_atomic_state_base_t base;
+@@ -162,6 +187,7 @@ struct nv_drm_plane_fence_cb_data {
+     struct dma_fence_cb dma_fence_cb;
+     struct nv_drm_device *nv_dev;
+     NvU32 semaphore_index;
++    int diagnostic_ticket;
+ };
+ 
+ static void
+@@ -174,6 +200,11 @@ __nv_drm_plane_fence_cb(
+         container_of(cb_data, typeof(*fence_data), dma_fence_cb);
+     struct nv_drm_device *nv_dev = fence_data->nv_dev;
+ 
++    if (nv_drm_sem_log(nv_dev)) {
++        NV_DRM_DEV_LOG_INFO(nv_dev,
++            "SEM_DIAG callback ticket=%d slot=%u fence=%p",
++            fence_data->diagnostic_ticket, fence_data->semaphore_index, fence);
++    }
+     dma_fence_put(fence);
+     nvKms->signalDisplaySemaphore(nv_dev->pDevice, fence_data->semaphore_index);
+     nv_drm_free(fence_data);
+@@ -254,6 +285,7 @@ static int __nv_drm_convert_in_fences(
+         }
+ 
+         if (idx_count == nv_dev->display_semaphores.count) {
++            nv_drm_sem_snapshot(nv_dev, "exhaustion");
+             NV_DRM_DEV_LOG_ERR(
+                 nv_dev,
+                 "Failed to initialize semaphore for plane fence");
+@@ -273,12 +305,26 @@ static int __nv_drm_convert_in_fences(
+             NV_DRM_DEV_LOG_ERR(
+                 nv_dev,
+                 "Failed to allocate callback data for plane fence");
++            if (nv_drm_sem_log(nv_dev))
++                NV_DRM_DEV_LOG_INFO(nv_dev,
++                    "SEM_DIAG cancel state=%p slot=%u reason=allocation", state, semaphore_index);
+             nvKms->cancelDisplaySemaphore(nv_dev->pDevice, semaphore_index);
+             return -ENOMEM;
+         }
+ 
+         fence_data->nv_dev = nv_dev;
+         fence_data->semaphore_index = semaphore_index;
++        fence_data->diagnostic_ticket = 0;
++        if (nv_drm_sem_diag) {
++            fence_data->diagnostic_ticket = atomic_inc_return(&nv_dev->sem_diag_ticket);
++            if (nv_drm_sem_log(nv_dev)) {
++                NV_DRM_DEV_LOG_INFO(nv_dev,
++                    "SEM_DIAG reserve state=%p ticket=%d slot=%u plane=%u "
++                    "fence=%p",
++                    state, fence_data->diagnostic_ticket, semaphore_index,
++                    plane->base.id, plane_state->fence);
++            }
++        }
+ 
+         ret = dma_fence_add_callback(plane_state->fence,
+                                      &fence_data->dma_fence_cb,
+@@ -305,6 +351,10 @@ static int __nv_drm_convert_in_fences(
+             NV_DRM_DEV_LOG_ERR(
+                 nv_dev,
+                 "Failed plane fence callback registration");
++            if (nv_drm_sem_log(nv_dev))
++                NV_DRM_DEV_LOG_INFO(nv_dev,
++                    "SEM_DIAG cancel state=%p ticket=%d slot=%u ret=%d",
++                    state, fence_data->diagnostic_ticket, semaphore_index, ret);
+             /* Fence callback registration failed */
+             nvKms->cancelDisplaySemaphore(nv_dev->pDevice, semaphore_index);
+             nv_drm_free(fence_data);
+@@ -475,6 +525,9 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
+                                              new_crtc_state);
+ 
+             if (ret != 0) {
++                if (nv_drm_sem_log(nv_dev))
++                    NV_DRM_DEV_LOG_INFO(nv_dev,
++                        "SEM_DIAG convert-failed state=%p ret=%d", state, ret);
+                 return ret;
+             }
+         }
+@@ -501,9 +554,14 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
+                                    requested_config,
+                                    &reply_config,
+                                    commit)) {
++        if (commit && nv_drm_sem_log(nv_dev))
++            NV_DRM_DEV_LOG_INFO(nv_dev, "SEM_DIAG apply-failed state=%p", state);
+         return -EINVAL;
+     }
+ 
++    if (commit && nv_drm_sem_log(nv_dev))
++        NV_DRM_DEV_LOG_INFO(nv_dev, "SEM_DIAG apply-ok state=%p", state);
++
+ #ifdef NV_DRM_SUPPORT_CONTENT_PROTECTION_PROPERTY
+     if (commit) {
+         struct drm_connector *connector;
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-os-interface.c b/kernel-open/nvidia-drm/nvidia-drm-os-interface.c
+index 2cd576e..1aeef27 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-os-interface.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-os-interface.c
+@@ -42,6 +42,7 @@
+ #include <drm/drmP.h>
+ #endif
+ 
++bool nv_drm_sem_diag = false;
+ bool nv_drm_modeset_module_param = true;
+ bool nv_drm_fbdev_module_param = true;
+ bool nv_drm_vblank_module_param = false;
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-os-interface.h b/kernel-open/nvidia-drm/nvidia-drm-os-interface.h
+index 1a630ce..57b9405 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-os-interface.h
++++ b/kernel-open/nvidia-drm/nvidia-drm-os-interface.h
+@@ -59,6 +59,7 @@ typedef struct nv_timer nv_drm_timer;
+ struct page;
+ 
+ /* Set to true when the atomic modeset feature is enabled. */
++extern bool nv_drm_sem_diag;
+ extern bool nv_drm_modeset_module_param;
+ #if defined(NV_DRM_FBDEV_AVAILABLE)
+ /* Set to true when the nvidia-drm driver should install a framebuffer device */
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-priv.h b/kernel-open/nvidia-drm/nvidia-drm-priv.h
+index 982c9ef..939e88b 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-priv.h
++++ b/kernel-open/nvidia-drm/nvidia-drm-priv.h
+@@ -170,6 +170,10 @@ struct nv_drm_device {
+         NvU32 next_index;
+     } display_semaphores;
+ 
++    atomic_t sem_diag_snapshots;
++    atomic_t sem_diag_events;
++    atomic_t sem_diag_ticket;
++
+ #if defined(NV_DRM_HAS_HDR_OUTPUT_METADATA)
+     struct drm_property *nv_hdr_output_metadata_property;
+ #endif
+@@ -212,6 +216,8 @@ struct nv_drm_device {
+     struct list_head drm_lut_surface_pool;
+ };
+ 
++void nv_drm_sem_snapshot(struct nv_drm_device *nv_dev, const char *phase);
++
+ static inline NvU32 nv_drm_next_display_semaphore(
+     struct nv_drm_device *nv_dev)
+ {
+diff --git a/kernel-open/nvidia-drm/nvidia-drm.c b/kernel-open/nvidia-drm/nvidia-drm.c
+index 48b6070..ea175e7 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm.c
++++ b/kernel-open/nvidia-drm/nvidia-drm.c
+@@ -28,7 +28,7 @@
+ #include "nvidia-drm-drv.h"
+ 
+ static struct NvKmsKapiFunctionsTable nvKmsFuncsTable = {
+-    .versionString = NV_VERSION_STRING,
++    .versionString = NV_VERSION_STRING "-sem-diag-v1",
+ };
+ 
+ const struct NvKmsKapiFunctionsTable* const nvKms = &nvKmsFuncsTable;
+@@ -47,7 +47,7 @@ int nv_drm_init(void)
+     if (!nvKmsKapiGetFunctionsTable(&nvKmsFuncsTable)) {
+         NV_DRM_LOG_ERR(
+             "Version mismatch: nvidia-modeset.ko(%s) nvidia-drm.ko(%s)",
+-            nvKmsFuncsTable.versionString, NV_VERSION_STRING);
++            nvKmsFuncsTable.versionString, NV_VERSION_STRING "-sem-diag-v1");
+         return -EINVAL;
+     }
+ 
+diff --git a/src/nvidia-modeset/kapi/include/nvkms-kapi-notifiers.h b/src/nvidia-modeset/kapi/include/nvkms-kapi-notifiers.h
+index fa8ab09..e1fc4e8 100644
+--- a/src/nvidia-modeset/kapi/include/nvkms-kapi-notifiers.h
++++ b/src/nvidia-modeset/kapi/include/nvkms-kapi-notifiers.h
+@@ -93,6 +93,9 @@ void nvKmsKapiSignalDisplaySemaphore(struct NvKmsKapiDevice *device,
+ void nvKmsKapiCancelDisplaySemaphore(struct NvKmsKapiDevice *device,
+                                      NvU32 index);
+ 
++void nvKmsKapiSnapshotDisplaySemaphores(struct NvKmsKapiDevice *device,
++                                        NvU32 counts[4], NvU32 samples[8]);
++
+ NvU32 nvKmsKapiGetDisplaySemaphoreOffset(NvU32 index);
+ 
+ #endif /* __NVKMS_KAPI_NOTIFIERS_H__ */
+diff --git a/src/nvidia-modeset/kapi/interface/nvkms-kapi.h b/src/nvidia-modeset/kapi/interface/nvkms-kapi.h
+index f958cf8..4753c50 100644
+--- a/src/nvidia-modeset/kapi/interface/nvkms-kapi.h
++++ b/src/nvidia-modeset/kapi/interface/nvkms-kapi.h
+@@ -1598,6 +1598,12 @@ struct NvKmsKapiFunctionsTable {
+         NvU32 semaphoreIndex
+     );
+ 
++    /* Diagnostic snapshot; counts[4] and samples[8] are caller-owned.
++     * Reads race hardware/callback updates and do not form an atomic snapshot.
++     */
++    void (*snapshotDisplaySemaphores)(struct NvKmsKapiDevice *device,
++                                      NvU32 counts[4], NvU32 samples[8]);
++
+     /*!
+      * Immediately cancel use of a display semaphore by resetting its value to
+      * its initial state.
+diff --git a/src/nvidia-modeset/kapi/src/nvkms-kapi-notifiers.c b/src/nvidia-modeset/kapi/src/nvkms-kapi-notifiers.c
+index 9f7d430..2cfa09d 100644
+--- a/src/nvidia-modeset/kapi/src/nvkms-kapi-notifiers.c
++++ b/src/nvidia-modeset/kapi/src/nvkms-kapi-notifiers.c
+@@ -333,6 +333,25 @@ void nvKmsKapiCancelDisplaySemaphore(struct NvKmsKapiDevice *device,
+     }
+ }
+ 
++void nvKmsKapiSnapshotDisplaySemaphores(struct NvKmsKapiDevice *device,
++                                        NvU32 counts[4], NvU32 samples[8])
++{
++    NvU32 i;
++    for (i = 0; i < 4; i++) counts[i] = 0;
++    for (i = 0; i < 8; i++) samples[i] = 0;
++    for (i = 0; i < device->numDisplaySemaphores; i++) {
++        struct nvKmsParsedSemaphore sem;
++        nvKmsParseSemaphore(i, device->semaphore.pLinearAddress, &sem);
++        if (i < 8) samples[i] = sem.payload;
++        switch (sem.payload) {
++        case NVKMS_KAPI_SEMAPHORE_VALUE_DONE: counts[0]++; break;
++        case NVKMS_KAPI_SEMAPHORE_VALUE_NOT_READY: counts[1]++; break;
++        case NVKMS_KAPI_SEMAPHORE_VALUE_READY: counts[2]++; break;
++        default: counts[3]++; break;
++        }
++    }
++}
++
+ NvU32 nvKmsKapiGetDisplaySemaphoreOffset(NvU32 index)
+ {
+     return nvKmsSizeOfSemaphore() * index;
+diff --git a/src/nvidia-modeset/kapi/src/nvkms-kapi.c b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+index 91b619e..bc71331 100644
+--- a/src/nvidia-modeset/kapi/src/nvkms-kapi.c
++++ b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+@@ -4136,8 +4136,8 @@ NvBool nvKmsKapiGetFunctionsTableInternal
+         return NV_FALSE;
+     }
+ 
+-    if (nvkms_strcmp(funcsTable->versionString, NV_VERSION_STRING) != 0) {
+-        funcsTable->versionString = NV_VERSION_STRING;
++    if (nvkms_strcmp(funcsTable->versionString, NV_VERSION_STRING "-sem-diag-v1") != 0) {
++        funcsTable->versionString = NV_VERSION_STRING "-sem-diag-v1";
+         return NV_FALSE;
+     }
+ 
+@@ -4209,6 +4209,7 @@ NvBool nvKmsKapiGetFunctionsTableInternal
+     funcsTable->setCallbacks = nvKmsKapiSetCallbacks;
+     funcsTable->framebufferConsoleDisabled = FramebufferConsoleDisabled;
+ 
++    funcsTable->snapshotDisplaySemaphores = nvKmsKapiSnapshotDisplaySemaphores;
+     funcsTable->tryInitDisplaySemaphore = nvKmsKapiTryInitDisplaySemaphore;
+     funcsTable->signalDisplaySemaphore = nvKmsKapiSignalDisplaySemaphore;
+     funcsTable->cancelDisplaySemaphore = nvKmsKapiCancelDisplaySemaphore;

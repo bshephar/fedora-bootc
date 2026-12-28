@@ -1,0 +1,15 @@
+FROM registry.fedoraproject.org/fedora:45
+
+RUN dnf install -y \
+        https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-45.noarch.rpm \
+        https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-45.noarch.rpm && \
+    dnf install -y git python3 mock mock-rpmfusion-free mock-rpmfusion-nonfree \
+        rpm createrepo_c && \
+    dnf clean all
+
+# Nested Mock uses chroot isolation, not systemd-nspawn or nested OCI pulls.
+# The runner requires rootful Podman --privileged. Mount only the build workspace,
+# never host signing keys, the host root, or the Podman socket.
+RUN printf "config_opts['isolation'] = 'simple'\nconfig_opts['use_bootstrap'] = False\n" \
+        >> /etc/mock/site-defaults.cfg
+WORKDIR /workspace

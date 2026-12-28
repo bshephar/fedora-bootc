@@ -1,0 +1,407 @@
+# Laptop bootc refresh from the latest Fedora base.
+#
+# This builds the workstation target: Fedora's kernel plus the newest completed
+# local NVIDIA RPM repository, signed with the enrolled MOK. It does not fetch
+# NVIDIA Git sources, compile a kernel, move the stable tag, or reboot.
+#
+#   just all       pinned RPMs, latest Fedora image, and pinned linux-next
+#   just check     local prerequisites; no network
+#   just plan      pull the latest base and print the resolved build
+#   just build     local dated image and bootc container lint
+#   just verify    kernel, signer, and private-key checks
+#   just publish   push the dated tag, then move registry :45
+#   just stage     queue registry :45 for the next reboot; does not reboot now
+#
+# Other components, all local and none of them move the stable tag:
+#   just rpms            pinned open-gpu-kernel-modules and RPM Fusion userspace
+#   just linux-next      pinned linux-next test image, not upstream HEAD
+#   just diag-modules    opt-in semaphore diagnostic modules
+# just publish refuses linux-next and diagnostic tags.
+#
+# Optional build overrides: NVIDIA_VERSION, RPM_REPO, KERNEL_VERSION,
+# NVIDIA_MOK_KEY, NVIDIA_MOK_CERT, FEDORA_BASE_IMAGE, TEST_IMAGE,
+# OPEN_REF, RPM_WORK, KERNEL_BUILD_JOBS.
+
+set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
+set positional-arguments
+set dotenv-load
+
+# Enrolled MOK paths belong in gitignored .env (NVIDIA_MOK_KEY / NVIDIA_MOK_CERT).
+# Do not put the key filename in this file.
+
+image_repo := "ghcr.io/bshephar/fedora-bootc"
+fedora_major := "45"
+today := `date +%Y%m%d`
+stable_tag := image_repo + ":" + fedora_major
+dated_tag := stable_tag + "-" + today
+
+export IMAGE_REPO := image_repo
+export FEDORA_MAJOR := fedora_major
+export STABLE_TAG := stable_tag
+export FEDORA_BASE_IMAGE := env("FEDORA_BASE_IMAGE", "quay.io/fedora-ostree-desktops/silverblue:" + fedora_major)
+export MOK_KEY := env("NVIDIA_MOK_KEY", "")
+export MOK_CERT := env("NVIDIA_MOK_CERT", "")
+export AUTHFILE := env("BOOTC_AUTHFILE", justfile_directory() + "/auth")
+
+_default:
+    @just --list
+
+# Confirm MOK enrollment, the RPM repository, and sudo. Does not pull or build.
+[group('image')]
+check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sudo -n true
+    sudo -n podman version >/dev/null
+    if [[ -z ${MOK_KEY} || -z ${MOK_CERT} ]]; then
+        echo "Set NVIDIA_MOK_KEY and NVIDIA_MOK_CERT, or put them in gitignored .env" >&2
+        exit 1
+    fi
+    sudo -n test -f "$MOK_KEY"
+    sudo -n test -f "$MOK_CERT"
+    enrollment=$(sudo -n mokutil --test-key "$MOK_CERT" 2>&1 || true)
+    [[ $enrollment == *'is already enrolled' || $enrollment == *'is already in the built-in trusted keyring' ]] || {
+        printf '%s\n' "$enrollment" >&2
+        exit 1
+    }
+    repo=$(just _rpm-repo)
+    version=$(sudo -n python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$repo/open-kernel-build.json")
+    commit=$(sudo -n python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["open_kernel_modules"]["commit"])' "$repo/open-kernel-build.json")
+    if [[ -n ${NVIDIA_VERSION:-} && ${NVIDIA_VERSION} != "$version" && -z ${RPM_REPO:-} ]]; then
+        echo "Newest repo is $version, not requested $NVIDIA_VERSION" >&2
+        exit 1
+    fi
+    printf 'MOK enrolled: %s\n' "$MOK_CERT"
+    printf 'RPM repo: %s\n' "$repo"
+    printf 'NVIDIA: %s %s\n' "$version" "$commit"
+    if [[ -e $AUTHFILE && ! -L $AUTHFILE ]]; then
+        printf 'Auth file present: %s\n' "$AUTHFILE"
+    else
+        printf 'Auth file missing (required only for just publish): %s\n' "$AUTHFILE"
+    fi
+    printf 'Stable tag: %s\n' "$STABLE_TAG"
+    printf 'Next local tag: %s-%s\n' "$STABLE_TAG" "$(date +%Y%m%d)"
+
+# Pull the latest Fedora base and print the image that just build would create.
+[group('image')]
+plan:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    args=(--print-plan --mok-key "$MOK_KEY" --mok-cert "$MOK_CERT")
+    [[ -n ${NVIDIA_VERSION:-} ]] && args+=(--nvidia-version "$NVIDIA_VERSION")
+    [[ -n ${RPM_REPO:-} ]] && args+=(--rpm-repo "$RPM_REPO")
+    [[ -n ${KERNEL_VERSION:-} ]] && args+=(--kernel-version "$KERNEL_VERSION")
+    exec bash linux-next/build-image.sh "${args[@]}"
+
+# Build a local dated image from the latest Fedora base. Does not push or reboot.
+[group('image')]
+build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    args=(--mok-key "$MOK_KEY" --mok-cert "$MOK_CERT")
+    [[ -n ${NVIDIA_VERSION:-} ]] && args+=(--nvidia-version "$NVIDIA_VERSION")
+    [[ -n ${RPM_REPO:-} ]] && args+=(--rpm-repo "$RPM_REPO")
+    [[ -n ${KERNEL_VERSION:-} ]] && args+=(--kernel-version "$KERNEL_VERSION")
+    exec bash linux-next/build-image.sh "${args[@]}"
+
+# Check a local workstation image. Defaults to today's dated tag.
+[group('image')]
+verify tag=dated_tag: (_refuse-non-workstation tag)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag=$1
+    if ! sudo -n podman image exists "$tag"; then
+        printf 'Local image not found: %s\nRun just build, or pass the dated tag.\n' "$tag" >&2
+        exit 1
+    fi
+    expected=$(sudo -n openssl x509 -inform DER -in "$MOK_CERT" -noout -subject -nameopt RFC2253 \
+        | sed -n 's/^subject=CN=\([^,]*\).*$/\1/p')
+    [[ -n $expected ]]
+    sudo -n podman image inspect "$tag" --format 'id={{{{.Id}}'
+    sudo -n podman run --rm --network=none --entrypoint bash \
+        -e EXPECTED_SIGNER="$expected" "$tag" -euo pipefail -c '
+            test ! -e /usr/share/linux-next/build.json
+            set -- $(rpm -q --qf "%{VERSION}-%{RELEASE}.%{ARCH}\n" kernel-core)
+            test "$#" -eq 1
+            kver=$1
+            case "$kver" in
+                *.fc45.*) ;;
+                *) printf "Refusing non-Fedora kernel %s\n" "$kver" >&2; exit 1 ;;
+            esac
+            test -z "$(find /etc/pki/akmods/private -type f -print -quit)"
+            test "$(modinfo -k "$kver" -F vermagic nvidia | cut -d" " -f1)" = "$kver"
+            test "$(modinfo -k "$kver" -F signer nvidia)" = "$EXPECTED_SIGNER"
+            test "$(modinfo -k "$kver" -F license nvidia)" = "Dual MIT/GPL"
+            version=$(modinfo -k "$kver" -F version nvidia)
+            printf "kernel=%s\nnvidia=%s\nsigner=%s\nprivate_key=absent\n" \
+                "$kver" "$version" "$EXPECTED_SIGNER"
+        '
+    printf 'Verified local image: %s\n' "$tag"
+
+# Push the dated image, then move and push the stable tag. Does not stage or reboot.
+[group('host')]
+publish tag=dated_tag: (verify tag)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag=$1
+    [[ $tag != "$STABLE_TAG" ]] || {
+        echo "Refusing to publish the stable tag as the source image" >&2
+        exit 1
+    }
+    [[ -e $AUTHFILE && ! -L $AUTHFILE ]] || {
+        printf 'Missing registry auth file: %s\n' "$AUTHFILE" >&2
+        exit 1
+    }
+    printf 'Pushing %s\n' "$tag"
+    sudo -n podman push --authfile "$AUTHFILE" "$tag"
+    printf 'Pointing %s at %s\n' "$STABLE_TAG" "$tag"
+    sudo -n podman tag "$tag" "$STABLE_TAG"
+    printf 'Pushing %s\n' "$STABLE_TAG"
+    sudo -n podman push --authfile "$AUTHFILE" "$STABLE_TAG"
+    printf 'Published. Not staged and not rebooted.\nNext: just stage\n'
+
+# Queue registry :45 for the next reboot. Does not reboot or use a local-only tag.
+[group('host')]
+stage mode="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mode=${1:-}
+    [[ $mode == "" || $mode == "replace" ]] || {
+        echo "Usage: just stage [replace]" >&2
+        exit 2
+    }
+    status=$(sudo -n bootc status --format json)
+    spec=$(jq -r '.spec.image.image' <<<"$status")
+    [[ $spec == "$STABLE_TAG" ]] || {
+        printf 'Host tracks %s, not %s. Refusing bootc upgrade.\n' "$spec" "$STABLE_TAG" >&2
+        exit 1
+    }
+    staged_image=$(jq -r '.status.staged.image.image.image // empty' <<<"$status")
+    staged_digest=$(jq -r '.status.staged.image.imageDigest // empty' <<<"$status")
+    if [[ -n $staged_image && $mode != replace ]]; then
+        printf 'A deployment is already staged (%s %s). Inspect just status, or run: just stage replace\n' \
+            "$staged_image" "$staged_digest" >&2
+        exit 1
+    fi
+    if [[ $(jq -r '.status.booted.pinned' <<<"$status") != true ]]; then
+        echo "Warning: booted deployment is not pinned." >&2
+    fi
+    rollback_pinned=$(jq -r '.status.rollback.pinned // empty' <<<"$status")
+    if [[ -n $rollback_pinned && $rollback_pinned != true ]]; then
+        echo "Warning: rollback deployment is not pinned." >&2
+    fi
+    printf 'Tracking %s\n' "$spec"
+    echo "This follows the registry tag, not an unpublished local image."
+    echo "bootc upgrade does not reboot. The staged deployment applies on the next reboot."
+    sudo -n bootc upgrade
+    printf '\n'
+    sudo -n bootc status
+    printf '\nNot rebooted. Check GPU, graphics, and suspend after reboot before discarding rollback.\n'
+
+# Show bootc status and local image tags.
+[group('host')]
+status:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sudo -n bootc status
+    printf '\n'
+    sudo -n podman images --format '{{{{.Repository}}:{{{{.Tag}} {{{{.ID}} {{{{.CreatedSince}}' \
+        | grep -E 'fedora-bootc|fedora-ostree-desktops/silverblue' || true
+
+# Show the pinned NVIDIA version, builder image, and RPM work directory.
+[group('rpms')]
+rpms-status:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ref=${OPEN_REF:-pinned}
+    work=$(just _rpm-work)
+    version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' nvidia-rpms/packages.json)
+    commit=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["open_kernel_modules"]["commit"])' nvidia-rpms/packages.json)
+    printf 'Pinned userspace: %s\n' "$version"
+    printf 'Pinned open modules: %s\n' "$commit"
+    printf 'OPEN_REF: %s\n' "$ref"
+    if [[ $ref == main ]]; then
+        echo "main is fetched and rejected unless version.mk matches the pinned userspace."
+    else
+        echo "This does not fetch latest open-gpu-kernel-modules. Use OPEN_REF=main to try."
+    fi
+    printf 'Work dir: %s\n' "$work"
+    if sudo -n podman image exists localhost/nvidia-rpm-builder:45; then
+        echo "Builder image: localhost/nvidia-rpm-builder:45"
+    else
+        echo "Builder image missing. Run: just rpms-builder"
+    fi
+
+# Build the rootful NVIDIA RPM builder image. It does not receive signing keys.
+[group('rpms')]
+rpms-builder:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sudo -n podman build -f nvidia-rpms/Containerfile -t localhost/nvidia-rpm-builder:45 nvidia-rpms
+
+# Fetch pinned sources on the host. Does not run Mock or install a driver.
+[group('rpms')]
+rpms-prepare:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ref=${OPEN_REF:-pinned}
+    work=$(just _rpm-work)
+    [[ -e $work && -w $work || ! -e $work ]] || {
+        printf 'Work dir is not writable by this user: %s\n' "$work" >&2
+        echo "Use a fresh RPM_WORK under nvidia-rpms/work." >&2
+        exit 1
+    }
+    python3 nvidia-rpms/build.py prepare --work-dir "$work" --open-ref "$ref"
+
+# Build RPMs in the privileged builder container. Does not install or publish them.
+[group('rpms')]
+rpms-build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ref=${OPEN_REF:-pinned}
+    work=$(just _rpm-work)
+    if ! sudo -n podman image exists localhost/nvidia-rpm-builder:45; then
+        just rpms-builder
+    fi
+    rel=${work#"$PWD/nvidia-rpms/"}
+    name=${RPM_CONTAINER:-nvidia-rpm-build-$(date +%Y%m%dT%H%M%S)}
+    if sudo -n podman container exists "$name"; then
+        printf 'Container %s already exists. Set RPM_CONTAINER or remove it.\n' "$name" >&2
+        exit 1
+    fi
+    printf 'Building RPMs in %s from %s (OPEN_REF=%s). No driver install.\n' "$name" "$work" "$ref"
+    log="$PWD/nvidia-rpms/work/rpm-container-${name}.log"
+    sudo -n podman run --name "$name" --privileged --network=host --pids-limit=4096 \
+        -v "$PWD/nvidia-rpms:/workspace:Z" \
+        localhost/nvidia-rpm-builder:45 \
+        python3 build.py build --work-dir "/workspace/$rel" --open-ref "$ref" \
+        2>&1 | tee "$log"
+    container_repo=$(sed -n 's/^RPM repository: //p' "$log" | tail -1)
+    [[ $container_repo == /workspace/* ]] || {
+        echo "RPM build finished without a /workspace repository path." >&2
+        exit 1
+    }
+    host_repo="$PWD/nvidia-rpms/${container_repo#/workspace/}"
+    sudo -n test -f "$host_repo/open-kernel-build.json"
+    sudo -n test -f "$host_repo/repodata/repomd.xml"
+    sudo -n test -f "$host_repo/open-gpu-kernel-modules.tar.gz"
+    printf '%s\n' "$host_repo" > nvidia-rpms/work/latest-repo.path
+    printf 'Builder container kept for logs: %s\n' "$name"
+    printf 'Recorded RPM repo: %s\nNot installed or published.\n' "$host_repo"
+
+# Rebuild pinned RPMs, then both local images. Does not publish, stage, or reboot.
+[group('all')]
+all: rpms
+    #!/usr/bin/env bash
+    set -euo pipefail
+    repo=$(cat nvidia-rpms/work/latest-repo.path)
+    sudo -n test -f "$repo/open-kernel-build.json"
+    export RPM_REPO=$repo
+    printf 'Using new RPM repo for both images: %s\n' "$RPM_REPO"
+    echo "NVIDIA and linux-next stay pinned. OPEN_REF=main is fail-closed."
+    echo "This does not publish, stage, or reboot."
+    just build
+    just linux-next
+
+# Prepare pinned sources, then build the local NVIDIA RPM repository.
+[group('rpms')]
+rpms: rpms-prepare
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just rpms-build
+
+# Print the pinned linux-next image inputs. Does not compile or fetch the kernel.
+[group('linux-next')]
+linux-next-plan:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    commit=$(sed -n 's/^ARG LINUX_NEXT_COMMIT=//p' Containerfile)
+    [[ $commit =~ ^[0-9a-f]{40}$ ]]
+    repo=$(just _rpm-repo)
+    version=$(sudo -n python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$repo/open-kernel-build.json")
+    nvidia=$(sudo -n python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["open_kernel_modules"]["commit"])' "$repo/open-kernel-build.json")
+    patch=$(sha256sum nvidia-linux-next-compat.patch | cut -d' ' -f1)
+    tag=${TEST_IMAGE:-ghcr.io/bshephar/fedora-bootc:45-linux-next-$(date +%Y%m%d)}
+    printf 'linux-next commit: %s\n' "$commit"
+    echo "Pinned in Containerfile. This is not linux-next HEAD."
+    printf 'patch: %s\n' "$patch"
+    printf 'RPM repo: %s\n' "$repo"
+    printf 'NVIDIA: %s %s\n' "$version" "$nvidia"
+    printf 'tag: %s\n' "$tag"
+    echo "just linux-next compiles that pinned kernel locally. It does not push or reboot."
+
+# Build the pinned linux-next test image. Does not push, stage, or reboot.
+[group('linux-next')]
+linux-next:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    commit=$(sed -n 's/^ARG LINUX_NEXT_COMMIT=//p' Containerfile)
+    [[ $commit =~ ^[0-9a-f]{40}$ ]]
+    repo=$(just _rpm-repo)
+    export TEST_IMAGE=${TEST_IMAGE:-ghcr.io/bshephar/fedora-bootc:45-linux-next-$(date +%Y%m%d)}
+    printf 'Compiling pinned linux-next %s, not upstream HEAD.\n' "$commit"
+    printf 'Tag: %s\n' "$TEST_IMAGE"
+    exec bash linux-next/build.sh "$repo" "$MOK_KEY" "$MOK_CERT"
+
+# Build the withdrawn-from-testing semaphore diagnostic modules. Does not install them.
+[group('diag')]
+diag-modules:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "Opt-in 615.71.09 diagnostic modules only. Not the laptop image."
+    exec bash nvidia-diagnostics/build.sh
+
+# Build the opt-in diagnostic image. Does not push, switch, or reboot.
+[group('diag')]
+diag-image:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "Opt-in diagnostic image. It does not replace ghcr.io/bshephar/fedora-bootc:45."
+    export NVIDIA_MOK_KEY="$MOK_KEY" NVIDIA_MOK_CERT="$MOK_CERT"
+    exec bash nvidia-diagnostics/build-image.sh
+
+[private]
+_rpm-repo:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -n ${RPM_REPO:-} ]]; then
+        sudo -n test -f "$RPM_REPO/open-kernel-build.json"
+        sudo -n test -f "$RPM_REPO/repodata/repomd.xml"
+        sudo -n test -f "$RPM_REPO/open-gpu-kernel-modules.tar.gz"
+        sudo -n realpath "$RPM_REPO"
+        exit 0
+    fi
+    sudo -n python3 -c 'import json,pathlib,sys; root=pathlib.Path(sys.argv[1]); found=[(tuple(int(p) for p in json.loads(m.read_text())["version"].split(".")), str(m.parent)) for m in root.glob("git-*/results/*/repo/open-kernel-build.json") if (m.parent/"repodata/repomd.xml").is_file() and (m.parent/"open-gpu-kernel-modules.tar.gz").is_file()]; assert found, "no completed NVIDIA RPM repository"; print(sorted(found)[-1][1])' "$PWD/nvidia-rpms/work"
+
+[private]
+_rpm-work:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ref=${OPEN_REF:-pinned}
+    [[ $ref == pinned || $ref == main || $ref =~ ^[0-9a-f]{40}$ ]] || {
+        echo "OPEN_REF must be pinned, main, or a 40-character commit." >&2
+        exit 2
+    }
+    work=$(realpath -m "${RPM_WORK:-$PWD/nvidia-rpms/work/git-build}")
+    case "$work" in
+        "$PWD/nvidia-rpms/work"/*) ;;
+        *)
+            echo "RPM_WORK must be inside nvidia-rpms/work so the builder mount can see it." >&2
+            exit 1
+            ;;
+    esac
+    printf '%s\n' "$work"
+
+[private]
+_refuse-non-workstation tag:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag=$1
+    case "$tag" in
+        "$IMAGE_REPO:$FEDORA_MAJOR-"[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+        *)
+            printf 'Refusing non-workstation tag: %s\n' "$tag" >&2
+            printf 'Publish only ghcr.io/bshephar/fedora-bootc:45-YYYYMMDD.\n' >&2
+            exit 1
+            ;;
+    esac

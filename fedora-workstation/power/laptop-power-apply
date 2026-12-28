@@ -1,0 +1,42 @@
+#!/bin/bash
+# Boot-time backstop for the udev rules in 90-laptop-runtime-pm.rules.
+# Missing devices are ignored so the unit does not fail off this laptop.
+set -u
+
+apply() {
+    local node=$1 value=$2
+    if [[ -e $node ]]; then
+        printf '%s\n' "$value" >"$node" 2>/dev/null || true
+    fi
+}
+
+for dev in /sys/bus/pci/devices/*; do
+    [[ -e $dev/vendor && -e $dev/device && -e $dev/class ]] || continue
+    vendor=$(<"$dev/vendor")
+    device=$(<"$dev/device")
+    class=$(<"$dev/class")
+    if [[ $class == 0x010802 ]]; then
+        apply "$dev/power/control" auto
+    fi
+    case "${vendor}:${device}" in
+        0x8086:0x774c|0x8086:0x7d0d|0x8086:0x777f)
+            apply "$dev/power/control" auto
+            ;;
+        0x8086:0x7740)
+            apply "$dev/power/wakeup" disabled
+            ;;
+    esac
+    if [[ $vendor == 0x10de && $class == 0x030000 ]]; then
+        apply "$dev/power/control" auto
+    fi
+done
+
+for dev in /sys/bus/usb/devices/*; do
+    [[ -e $dev/idVendor && -e $dev/idProduct ]] || continue
+    vendor=$(<"$dev/idVendor")
+    product=$(<"$dev/idProduct")
+    if [[ $vendor == 0b05 && $product == 19b6 ]]; then
+        apply "$dev/power/control" on
+        apply "$dev/power/autosuspend" -1
+    fi
+done

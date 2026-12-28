@@ -1,0 +1,23 @@
+{
+  "image_tag": "ghcr.io/bshephar/fedora-bootc:45-sem-diag-615.71.09-aaa2a738f6d9-r2",
+  "published_digest": "sha256:48f555f8b28cdbefc1d8cb71858d5d0fa5bf476d7f9f3e68f54e5bab0df45562",
+  "base_digest": "sha256:fb1e4497ea897d80867b507ef5e3e3b7f5d4cebb677c2d0977fd19f13f514946",
+  "patch_sha256": "aaa2a738f6d95d86a001d28d917e370a9265178670d218ad0908eacd3e5d9376",
+  "kernel": "7.2.11-300.fc45.x86_64",
+  "nvidia_version": "615.71.09",
+  "state": "known_good_restored_and_booted",
+  "reboot_performed": false,
+  "diagnostic_karg_verified": true,
+  "image_and_initramfs_verified": true,
+  "bootc_lint": {
+    "passed": 10,
+    "warnings": 4,
+    "identical_to_base": true
+  },
+  "staged_ostree_checksum": "f016c07895ba730eb5e68520a4e9fff280d4836533b9f676b91f837584f89a69",
+  "runtime_validation": "Original NVIDIA driver loaded, GDM active, local user sessions present; no repeat of diagnostic kernel oops or decompression failure in current boot. Reduced diagnostic source remains undeployed.",
+  "corrects_digest": "sha256:1cecf9f02e95abb72f3ce5f4a1a2a86e5e0663c15e9797bd598dcbe03272fe08",
+  "compression": "XZ CRC32, single-thread, 1MiB dictionary",
+  "kernel_compressed_uvm_load_verified": true,
+  "recovery_digest": "sha256:fb1e4497ea897d80867b507ef5e3e3b7f5d4cebb677c2d0977fd19f13f514946"
+}

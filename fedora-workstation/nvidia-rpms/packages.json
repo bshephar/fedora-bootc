@@ -1,0 +1,15 @@
+{
+  "fedora": 45,
+  "version": "620.73.04",
+  "open_kernel_modules": {
+    "repository": "https://github.com/NVIDIA/open-gpu-kernel-modules.git",
+    "commit": "a4b95f6a2db0bba10ccaccef79190a3c18dcf14a"
+  },
+  "packages": [
+    {"name": "xorg-x11-drv-nvidia", "commit": "63f645c6060ad3d14c541f767040cc710ca05788", "arches": ["x86_64", "i686"]},
+    {"name": "nvidia-modprobe", "commit": "368ee8beb592024aea3299a3f389833529cc0050", "arches": ["x86_64"]},
+    {"name": "nvidia-persistenced", "commit": "0eeb463a2f372ad4cb71fd8b1c0ef50e265f58ef", "arches": ["x86_64"]},
+    {"name": "nvidia-settings", "commit": "714ca0a0f6f8f1447d8247596cc4baecb0a3c65f", "arches": ["x86_64"]},
+    {"name": "nvidia-kmod", "commit": "88a4e73bfc18a3cf06099b9747355c41243159e4", "arches": ["x86_64"]}
+  ]
+}

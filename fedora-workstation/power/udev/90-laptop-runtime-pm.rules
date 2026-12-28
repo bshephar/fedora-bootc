@@ -1,0 +1,23 @@
+# Narrow runtime PM for the G16. Do not autosuspend the ASUS ITE MCU, do not
+# runtime-PM the CNVi Wi-Fi device, and do not touch VMD, SPI, DTT, or the
+# host bridge. Those were in the Powertop "needs tuning" list and are skipped
+# on purpose.
+
+# NVMe controller (Micron 2500, behind VMD on this laptop).
+ACTION=="add", SUBSYSTEM=="pci", ATTR{class}=="0x010802", TEST=="power/control", ATTR{power/control}="auto"
+
+# Unused Intel GNA, platform monitoring, and shared SRAM.
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x8086", ATTR{device}=="0x774c", TEST=="power/control", ATTR{power/control}="auto"
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x8086", ATTR{device}=="0x7d0d", TEST=="power/control", ATTR{power/control}="auto"
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x8086", ATTR{device}=="0x777f", TEST=="power/control", ATTR{power/control}="auto"
+
+# Allow NVIDIA RTD3 when no client holds the GPU. An open /dev/nvidia* fd
+# still keeps the device active; this only clears a stuck power/control=on.
+ACTION=="add|bind|change", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030000", TEST=="power/control", ATTR{power/control}="auto"
+
+# ASUS Aura / keyboard MCU (ITE 0b05:19b6). Autosuspend breaks asusd.
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="0b05", ATTR{idProduct}=="19b6", ATTR{power/control}="on", ATTR{power/autosuspend}="-1"
+
+# Keep WoWLAN off. Do not change this device's runtime PM; Wi-Fi power
+# management has correlated with roam stalls on this laptop.
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x8086", ATTR{device}=="0x7740", ATTR{power/wakeup}="disabled"

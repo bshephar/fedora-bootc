@@ -16,3 +16,5 @@ auth
 *.pfx
 *.auth
 *.esl
+# Diagnostic source trees and module build products.
+nvidia-diagnostics/work/

@@ -1,7 +1,22 @@
 ARG FEDORA_MAJOR_VERSION=45
 ARG FEDORA_DE=silverblue
 
-FROM quay.io/fedora-ostree-desktops/${FEDORA_DE}:${FEDORA_MAJOR_VERSION}
+# Opt-in diagnostic target preserves the exact currently booted baseline.
+# Build with --target semaphore-diagnostics and an explicit nvidia_diag_modules context.
+FROM ghcr.io/bshephar/fedora-bootc@sha256:fb1e4497ea897d80867b507ef5e3e3b7f5d4cebb677c2d0977fd19f13f514946 AS semaphore-diagnostics
+ARG NVIDIA_DIAG_PATCH_SHA256
+ARG NVIDIA_DIAG_INPUT_SHA256
+LABEL org.opencontainers.image.description="NVIDIA 615.71.09 display semaphore diagnostics on kernel 7.2.11"
+LABEL io.nvidia.sem-diag.patch-sha256="${NVIDIA_DIAG_PATCH_SHA256}"
+RUN --mount=type=bind,from=nvidia_diag_modules,source=.,target=/run/nvidia-diag,ro \
+    --mount=type=secret,id=nvidia_mok_key,required=true \
+    --mount=type=secret,id=nvidia_mok_cert,required=true \
+    test -n "${NVIDIA_DIAG_PATCH_SHA256}" && \
+    test "$(sha256sum /run/nvidia-diag/0001-display-semaphore-diagnostics.patch | cut -d' ' -f1)" = "${NVIDIA_DIAG_PATCH_SHA256}" && \
+    test "$(sha256sum /run/nvidia-diag/SHA256SUMS | cut -d' ' -f1)" = "${NVIDIA_DIAG_INPUT_SHA256}" && \
+    bash /run/nvidia-diag/install-in-image.sh
+
+FROM quay.io/fedora-ostree-desktops/${FEDORA_DE}:${FEDORA_MAJOR_VERSION} AS workstation-base
 
 RUN curl -fsSL -o /etc/yum.repos.d/tailscale.repo https://pkgs.tailscale.com/stable/centos/9/tailscale.repo
 
@@ -118,7 +133,11 @@ RUN dnf install -y \
         ostree-devel \
         perl-open \
         pre-commit \
+        intel-lpmd \
         powertop \
+        thermald \
+        tuned \
+        tuned-ppd \
         python3-devel \
         python3-jupyter-core \
         python3-pip \
@@ -187,6 +206,32 @@ RUN dnf install -y \
         xdg-desktop-portal-hyprland && \
     dnf clean all
 
+# Silverblue presets GDM. Hyprland does not need it, and the greeter's
+# session tracking has been leaving stale logind sessions. Fedora's display
+# manager preset enables every installed greeter and the first one wins, so
+# swap the package and pin the alias rather than relying on install order.
+# gnome-initial-setup links libgdm, so it cannot survive the swap. The
+# Wayland greeter package does not pull in Plasma.
+#
+# sddm-breeze is the Plasma 6 Breeze greeter (currently 6.8.3). Fedora KDE
+# selects its branded copy, 01-breeze-fedora, through kde-settings-sddm.
+# The theme imports Plasma QML, so its dependency on plasma-workspace is
+# required; without it SDDM falls back to the embedded greeter.
+RUN dnf swap -y --allowerasing gdm sddm && \
+    dnf install -y --setopt=install_weak_deps=False \
+        sddm-wayland-generic \
+        sddm-breeze && \
+    ln -sfn /usr/lib/systemd/system/sddm.service \
+        /usr/lib/systemd/system/display-manager.service && \
+    systemctl enable sddm.service && \
+    test "$(readlink /usr/lib/systemd/system/display-manager.service)" = \
+        /usr/lib/systemd/system/sddm.service && \
+    test ! -e /usr/lib/systemd/system/gdm.service && \
+    test -d /usr/share/sddm/themes/01-breeze-fedora && \
+    grep -q '^Current=01-breeze-fedora$' \
+        /usr/lib/sddm/sddm.conf.d/kde_settings.conf && \
+    dnf clean all
+
 # Ensure the NVIDIA driver wins the race for the discrete GPU and that
 # both the Intel iGPU and NVIDIA dGPU drivers are available during early boot.
 RUN printf 'blacklist nouveau\noptions nouveau modeset=0\n' \
@@ -207,7 +252,8 @@ COPY nvidia-suspend.service nvidia-resume.service nvidia-hibernate.service \
     nvidia-suspend-then-hibernate.service /usr/lib/systemd/system/
 RUN set -eux; \
     chmod 0755 /usr/bin/nvidia-sleep.sh; \
-    printf 'options nvidia NVreg_UseKernelSuspendNotifiers=0\n' \
+    printf '%s\n' \
+        'options nvidia NVreg_UseKernelSuspendNotifiers=0 NVreg_DynamicPowerManagement=0x03 NVreg_PreserveVideoMemoryAllocations=1 NVreg_TemporaryFilePath=/var/tmp' \
         > /usr/lib/modprobe.d/nvidia-suspend-procfs.conf; \
     systemctl enable \
         nvidia-suspend.service \
@@ -215,16 +261,45 @@ RUN set -eux; \
         nvidia-hibernate.service \
         nvidia-suspend-then-hibernate.service
 
+# Laptop power policy lives under /usr so a bootc upgrade applies it even
+# when /etc has local edits. /etc copies are defaults for a new install;
+# bootc keeps an already-modified /etc file. Do not enable supergfxd here:
+# a bad mode config can force the dGPU off. Hyprland holding /dev/nvidia*
+# still prevents RTD3 until that client releases the device.
+COPY power/sysctl.d/80-laptop-power.conf /usr/lib/sysctl.d/80-laptop-power.conf
+COPY power/modprobe.d/laptop-audio-pm.conf /usr/lib/modprobe.d/laptop-audio-pm.conf
+COPY power/udev/90-laptop-runtime-pm.rules /usr/lib/udev/rules.d/90-laptop-runtime-pm.rules
+COPY power/laptop-power-apply /usr/libexec/laptop-power-apply
+COPY power/laptop-power.service /usr/lib/systemd/system/laptop-power.service
+COPY power/tuned/asus-g16-battery/tuned.conf /usr/lib/tuned/profiles/asus-g16-battery/tuned.conf
+COPY power/tuned/recommend.d/10-asus-g16.conf /usr/lib/tuned/recommend.d/10-asus-g16.conf
+COPY power/tuned/ppd.conf /etc/tuned/ppd.conf
+COPY power/asusd/asusd.ron /etc/asusd/asusd.ron
+RUN chmod 0755 /usr/libexec/laptop-power-apply && \
+    install -d /etc/tuned /etc/asusd && \
+    printf '%s\n' asus-g16-battery > /etc/tuned/active_profile && \
+    printf '%s\n' manual > /etc/tuned/profile_mode && \
+    systemctl enable \
+        laptop-power.service \
+        tuned.service \
+        tuned-ppd.service \
+        thermald.service \
+        intel_lpmd.service
+
 # Build and sign NVIDIA modules for the exact kernel shipped in this image.
 # The signing certificate must already be enrolled in the target system's MOK database.
 # Supply the existing key pair as build secrets so the private key never enters
 # an image layer or the build context:
 #
+#   See README.md. A plain podman build fails: this step requires the
+#   nvidia_rpms context plus both enrolled MOK secrets, for example:
 #   sudo podman build \
-#     --build-context nvidia_rpms=/absolute/path/to/completed/repo \
+#     --build-arg NVIDIA_VERSION="$NVIDIA_VERSION" \
+#     --build-arg NVIDIA_OPEN_COMMIT="$NVIDIA_OPEN_COMMIT" \
+#     --build-context nvidia_rpms="$RPM_CONTEXT" \
 #     --secret id=nvidia_mok_key,src=/path/to/enrolled-named-key.priv \
 #     --secret id=nvidia_mok_cert,src=/path/to/enrolled-named-cert.der \
-#     -t ghcr.io/bshephar/fedora-bootc:44 .
+#     -t ghcr.io/bshephar/fedora-bootc:45 -f Containerfile .
 #
 # A bootc update must contain a coherent kernel, kmods, userspace, and initramfs;
 # never rely on akmods rebuilding the driver on the deployed machine.
@@ -249,7 +324,10 @@ RUN set -eux; \
 # Install the enrolled signing key before the NVIDIA package transaction so an
 # akmods transaction hook cannot build modules with an unintended key. Both
 # files are removed before this layer is committed; no key material is shipped.
-ARG NVIDIA_VERSION=615.71.09
+ARG NVIDIA_VERSION=620.73.04
+# Override with the resolved SHA in repo/open-kernel-build.json for newer sources.
+# A changed SHA invalidates the module-build layer, even with an external RPM context.
+ARG NVIDIA_OPEN_COMMIT=a4b95f6a2db0bba10ccaccef79190a3c18dcf14a
 # Local RPMs are a read-only additional build context, never an image layer.
 # Only this local repository permits unsigned RPMs; upstream checks stay enabled.
 RUN --mount=type=bind,from=nvidia_rpms,source=.,target=/run/nvidia-rpms,ro \
@@ -257,6 +335,11 @@ RUN --mount=type=bind,from=nvidia_rpms,source=.,target=/run/nvidia-rpms,ro \
     --mount=type=secret,id=nvidia_mok_cert,required=true \
     set -eux; \
     test -f /run/nvidia-rpms/repodata/repomd.xml; \
+    # Require Git-source provenance and select the exact custom akmod release. \
+    OPEN_COMMIT="$(python3 -c 'import json,re,sys; m=json.load(open(sys.argv[1])); c=m["open_kernel_modules"]["commit"]; assert m["version"] == sys.argv[2] and re.fullmatch("[0-9a-f]{40}", c); print(c)' /run/nvidia-rpms/open-kernel-build.json "${NVIDIA_VERSION}")"; \
+    test "${OPEN_COMMIT}" = "${NVIDIA_OPEN_COMMIT}"; \
+    OPEN_RELEASE="1.git$(printf '%s' "${OPEN_COMMIT}" | cut -c1-12)"; \
+    install -Dm0644 /run/nvidia-rpms/open-kernel-build.json /usr/share/nvidia/open-kernel-build.json; \
     cleanup_signing_key() { \
         rm -f /etc/pki/akmods/private/private_key.priv \
             /etc/pki/akmods/certs/public_key.der; \
@@ -282,7 +365,7 @@ RUN --mount=type=bind,from=nvidia_rpms,source=.,target=/run/nvidia-rpms,ro \
         --repofrompath=nvidia-local,file:///run/nvidia-rpms \
         --setopt=nvidia-local.gpgcheck=0 \
         --setopt=nvidia-local.repo_gpgcheck=0 \
-        "akmod-nvidia-${NVIDIA_VERSION}" \
+        "akmod-nvidia-${NVIDIA_VERSION}-${OPEN_RELEASE}.*" \
         "nvidia-modprobe-${NVIDIA_VERSION}" \
         "nvidia-settings-${NVIDIA_VERSION}" \
         "nvidia-persistenced-${NVIDIA_VERSION}" \
@@ -318,9 +401,8 @@ RUN --mount=type=bind,from=nvidia_rpms,source=.,target=/run/nvidia-rpms,ro \
         test "$(modinfo -k "${KERNEL_V}" -F signer "${module}")" = "${EXPECTED_SIGNER}"; \
         test "$(modinfo -k "${KERNEL_V}" -F sig_key "${module}" | tr '[:lower:]' '[:upper:]')" = "${EXPECTED_SIG_KEY}"; \
     done; \
-    # RPM Fusion carries both module implementations and selects the open one
-    # for modern GPUs. This image requires the open kernel module, so fail if a
-    # build unexpectedly produces the proprietary kernel module.
+    # The custom akmod compiles the full open-gpu-kernel-modules Git tree,
+    # including its OS-agnostic objects. Never accept a proprietary module.
     test "$(modinfo -k "${KERNEL_V}" -F license nvidia)" = 'Dual MIT/GPL'; \
     test -u /usr/bin/nvidia-modprobe; \
     dracut --no-hostonly --kver "${KERNEL_V}" --reproducible --zstd \
@@ -340,3 +422,32 @@ RUN --mount=type=bind,from=nvidia_rpms,source=.,target=/run/nvidia-rpms,ro \
     trap - EXIT; \
     test ! -e /etc/pki/akmods/private/private_key.priv; \
     dnf clean all
+
+# Experimental, explicitly selected target; never overwrite the stable tag.
+FROM workstation-base AS linux-next
+ARG LINUX_NEXT_GIT=https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git
+ARG LINUX_NEXT_COMMIT=3dd8c790a7b7027abdd568e36db5e82ffaea7c77
+ARG NVIDIA_LINUX_NEXT_PATCH_SHA256
+ARG KERNEL_BUILD_JOBS=8
+# Empty keeps the full linux-next compile. A release imports that compiled tree
+# from the kernel_modules context and rebuilds only the NVIDIA modules.
+ARG REUSE_KERNEL_RELEASE=
+ENV REUSE_KERNEL_RELEASE=${REUSE_KERNEL_RELEASE}
+LABEL org.opencontainers.image.description="Fedora 45 linux-next NVIDIA compatibility test"
+LABEL io.kernel.linux-next.commit="${LINUX_NEXT_COMMIT}"
+LABEL io.nvidia.linux-next.patch-sha256="${NVIDIA_LINUX_NEXT_PATCH_SHA256}"
+COPY nvidia-linux-next-compat.patch /usr/share/nvidia/linux-next-compat.patch
+COPY linux-next/build-in-image.sh /usr/libexec/linux-next-build
+RUN dnf install -y --setopt=install_weak_deps=False \
+        bc binutils bison diffutils elfutils-libelf-devel flex gcc gcc-c++ \
+        git-core hostname kmod make openssl-devel patch perl-interpreter \
+        rsync sbsigntools xz && dnf clean all
+RUN --mount=type=bind,from=nvidia_rpms,source=.,target=/run/nvidia-rpms,ro \
+    --mount=type=bind,from=kernel_modules,source=.,target=/run/kernel-modules,ro \
+    --mount=type=bind,from=kernel_headers,source=.,target=/run/kernel-headers,ro \
+    --mount=type=secret,id=nvidia_mok_key,required=true \
+    --mount=type=secret,id=nvidia_mok_cert,required=true \
+    bash /usr/libexec/linux-next-build
+
+# Podman selects the last stage by default. Keep the Fedora kernel default.
+FROM workstation-base AS workstation
